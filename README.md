@@ -182,8 +182,13 @@ curl -s -X PATCH http://localhost:8000/api/v1/rules/<RULE_ID> \
 # Trigger an immediate poll + evaluation cycle
 curl -s -X POST http://localhost:8000/api/v1/dev/evaluate-now | jq
 
-# View paginated alert events (newest first)
-curl -s "http://localhost:8000/api/v1/events?limit=20&offset=0" | jq
+# Simulate a price spike or drop with optional price_overrides (great for local demos)
+curl -s -X POST http://localhost:8000/api/v1/dev/evaluate-now \
+  -H "Content-Type: application/json" \
+  -d '{"price_overrides": {"NVDA": 150.00}}' | jq
+
+# View paginated alert events (newest first, optional symbol / delivery_status filters)
+curl -s "http://localhost:8000/api/v1/events?delivery_status=SENT&limit=20&offset=0" | jq
 ```
 
 ### 6. Delete a Rule

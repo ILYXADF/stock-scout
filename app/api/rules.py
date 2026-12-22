@@ -1,18 +1,19 @@
 from collections.abc import Callable
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.domain.evaluator import RuleStatus, RuleType
-from app.models import AlertEvent, AlertRule
+from app.models import AlertEvent, AlertRule, DeliveryStatus
 from app.schemas import (
     AlertEventRead,
     AlertRuleCreate,
     AlertRuleRead,
     AlertRuleUpdate,
+    EvaluateNowRequest,
     EvaluateNowResponse,
     PaginatedAlertEvents,
 )
@@ -21,9 +22,19 @@ from app.workers.tasks import run_evaluation_cycle
 router = APIRouter(prefix="/api/v1")
 
 
-def get_evaluation_runner() -> Callable[[], dict[str, object]]:
+def get_evaluation_runner() -> Callable[..., dict[str, object]]:
     """Return a callable that executes one poll-and-evaluate cycle."""
     return run_evaluation_cycle
+
+
+def _normalize_symbol_filter(symbol: str) -> str:
+    normalized = symbol.strip().upper()
+    if not normalized:
+        raise HTTPException(
+            status_code=422,
+            detail="symbol query parameter cannot be blank",
+        )
+    return normalized
 
 
 @router.post(
@@ -67,7 +78,7 @@ def list_rules(
     """List alert rules with optional symbol and status filtering."""
     stmt = select(AlertRule).order_by(AlertRule.created_at.desc())
     if symbol is not None:
-        stmt = stmt.where(AlertRule.symbol == symbol.strip().upper())
+        stmt = stmt.where(AlertRule.symbol == _normalize_symbol_filter(symbol))
     if rule_status is not None:
         stmt = stmt.where(AlertRule.status == rule_status)
     stmt = stmt.offset(offset).limit(limit)
@@ -163,6 +174,7 @@ def delete_rule(
 def list_events(
     symbol: str | None = Query(default=None, min_length=1, max_length=16),
     rule_id: UUID | None = Query(default=None),
+    delivery_status: DeliveryStatus | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
@@ -172,19 +184,20 @@ def list_events(
     count_stmt = select(func.count(AlertEvent.id))
 
     if symbol is not None:
-        normalized = symbol.strip().upper()
+        normalized = _normalize_symbol_filter(symbol)
         base_stmt = base_stmt.where(AlertEvent.symbol == normalized)
         count_stmt = count_stmt.where(AlertEvent.symbol == normalized)
     if rule_id is not None:
         base_stmt = base_stmt.where(AlertEvent.rule_id == rule_id)
         count_stmt = count_stmt.where(AlertEvent.rule_id == rule_id)
+    if delivery_status is not None:
+        base_stmt = base_stmt.where(AlertEvent.delivery_status == delivery_status)
+        count_stmt = count_stmt.where(AlertEvent.delivery_status == delivery_status)
 
     total = int(db.scalar(count_stmt) or 0)
     rows = list(
         db.scalars(
-            base_stmt.order_by(AlertEvent.triggered_at.desc())
-            .offset(offset)
-            .limit(limit)
+            base_stmt.order_by(AlertEvent.triggered_at.desc()).offset(offset).limit(limit)
         ).all()
     )
     items = [AlertEventRead.model_validate(row) for row in rows]
@@ -197,10 +210,14 @@ def list_events(
     tags=["dev"],
 )
 def evaluate_now(
-    runner: Callable[[], dict[str, object]] = Depends(get_evaluation_runner),
+    payload: EvaluateNowRequest | None = Body(default=None),
+    runner: Callable[..., dict[str, object]] = Depends(get_evaluation_runner),
 ) -> EvaluateNowResponse:
     """Manually trigger a poll and alert evaluation cycle for testing and demos."""
-    summary = runner()
+    if payload is not None and payload.price_overrides is not None:
+        summary = runner(price_overrides=payload.price_overrides)
+    else:
+        summary = runner()
     return EvaluateNowResponse(
         symbols_checked=int(summary["symbols_checked"]),
         skipped_symbols=int(summary["skipped_symbols"]),

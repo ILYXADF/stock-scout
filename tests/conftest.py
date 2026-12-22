@@ -101,10 +101,11 @@ def client(
             redis_client=fake_redis,  # type: ignore[arg-type]
             cache_ttl_seconds=30,
         )
-        return lambda: run_evaluation_cycle(
+        return lambda price_overrides=None: run_evaluation_cycle(
             session_factory=session_factory,
             market_data_service=service,
             enqueue_email_fn=lambda _event_id: None,
+            price_overrides=price_overrides,
         )
 
     app.dependency_overrides[get_db] = override_get_db

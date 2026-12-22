@@ -8,7 +8,7 @@ from html import escape
 from uuid import UUID
 
 from redis import Redis
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
 from app.config import get_settings
@@ -61,10 +61,16 @@ def run_evaluation_cycle(
     market_data_service: CachedMarketDataService | None = None,
     enqueue_email_fn: Callable[[str], None] = _enqueue_email_default,
     now: datetime | None = None,
+    price_overrides: dict[str, Decimal] | None = None,
 ) -> dict[str, object]:
     """Fetch quotes for active symbols, persist snapshots, evaluate rules, and queue emails."""
     settings = get_settings()
     now_utc = ensure_utc(now or datetime.now(UTC))
+    normalized_overrides = {
+        k.strip().upper(): Decimal(str(v))
+        for k, v in (price_overrides or {}).items()
+        if k and k.strip()
+    }
 
     redis_client: Redis | None = None
     owns_redis = False
@@ -87,7 +93,21 @@ def run_evaluation_cycle(
             active_symbols = list(
                 session.scalars(
                     select(AlertRule.symbol)
-                    .where(AlertRule.status.in_([RuleStatus.ARMED, RuleStatus.COOLDOWN]))
+                    .where(
+                        or_(
+                            AlertRule.status == RuleStatus.ARMED,
+                            and_(
+                                AlertRule.status == RuleStatus.COOLDOWN,
+                                or_(
+                                    AlertRule.cooldown_until.is_(None),
+                                    AlertRule.cooldown_until <= now_utc,
+                                    AlertRule.rule_type.in_(
+                                        [RuleType.PCT_CHANGE_UP, RuleType.PCT_CHANGE_DOWN]
+                                    ),
+                                ),
+                            ),
+                        )
+                    )
                     .distinct()
                 ).all()
             )
@@ -104,7 +124,9 @@ def run_evaluation_cycle(
                 "event_ids": [],
             }
 
-        quotes = market_data_service.get_quotes(unique_symbols)
+        symbols_to_fetch = [s for s in unique_symbols if s not in normalized_overrides]
+        quotes = market_data_service.get_quotes(symbols_to_fetch) if symbols_to_fetch else {}
+        quotes.update(normalized_overrides)
 
         skipped_symbols = 0
         rules_evaluated = 0
@@ -155,8 +177,7 @@ def run_evaluation_cycle(
                         .order_by(PriceSnapshot.fetched_at.asc())
                     ).all()
                     price_points = [
-                        PricePoint(price=row.price, fetched_at=row.fetched_at)
-                        for row in snap_rows
+                        PricePoint(price=row.price, fetched_at=row.fetched_at) for row in snap_rows
                     ]
 
                 session.add(
@@ -225,6 +246,18 @@ def _mark_event_failed(
         event = session.get(AlertEvent, event_uuid)
         if event is not None and event.delivery_status != DeliveryStatus.SENT:
             event.delivery_status = DeliveryStatus.FAILED
+            event.error_message = error_message[:1000]
+            session.commit()
+
+
+def _record_retry_error(
+    session_factory: sessionmaker[Session],
+    event_uuid: UUID,
+    error_message: str,
+) -> None:
+    with session_factory() as session:
+        event = session.get(AlertEvent, event_uuid)
+        if event is not None and event.delivery_status == DeliveryStatus.PENDING:
             event.error_message = error_message[:1000]
             session.commit()
 
@@ -338,5 +371,6 @@ def send_alert_email(self, event_id: str) -> dict[str, str]:
             _mark_event_failed(SessionLocal, UUID(event_id), str(exc))
             return {"status": "failed", "event_id": event_id, "error": str(exc)}
 
+        _record_retry_error(SessionLocal, UUID(event_id), str(exc))
         countdown = 2**self.request.retries
         raise self.retry(exc=exc, countdown=countdown) from exc

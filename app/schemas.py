@@ -102,6 +102,32 @@ class PaginatedAlertEvents(BaseModel):
     offset: int
 
 
+class EvaluateNowRequest(BaseModel):
+    """Optional overrides for manual evaluation cycles in development/demos."""
+
+    price_overrides: dict[str, Decimal] | None = None
+
+    @field_validator("price_overrides")
+    @classmethod
+    def validate_price_overrides(
+        cls,
+        value: dict[str, Decimal] | None,
+    ) -> dict[str, Decimal] | None:
+        if value is None:
+            return None
+        normalized: dict[str, Decimal] = {}
+        for symbol, price in value.items():
+            clean_symbol = symbol.strip().upper()
+            if not SYMBOL_PATTERN.fullmatch(clean_symbol):
+                raise ValueError(
+                    f"Invalid ticker symbol {symbol!r}; must match 1-16 uppercase chars"
+                )
+            if price <= Decimal("0"):
+                raise ValueError(f"Override price for {clean_symbol} must be positive")
+            normalized[clean_symbol] = price
+        return normalized
+
+
 class EvaluateNowResponse(BaseModel):
     """Summary returned from manual evaluation endpoint."""
 

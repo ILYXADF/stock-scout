@@ -86,9 +86,7 @@ def select_baseline_price(
     window_start = now_utc - timedelta(minutes=window_minutes)
 
     in_window = [
-        snap
-        for snap in snapshots
-        if window_start <= ensure_utc(snap.fetched_at) <= now_utc
+        snap for snap in snapshots if window_start <= ensure_utc(snap.fetched_at) <= now_utc
     ]
     if not in_window:
         return None
@@ -188,8 +186,7 @@ def evaluate_rule(
             formatted_price = price.quantize(PRICE_QUANTUM, rounding=ROUND_HALF_UP)
             formatted_threshold = threshold.quantize(PRICE_QUANTUM, rounding=ROUND_HALF_UP)
             message = (
-                f"{rule.symbol} dropped to ${formatted_price} "
-                f"(<= target ${formatted_threshold})"
+                f"{rule.symbol} dropped to ${formatted_price} (<= target ${formatted_threshold})"
             )
 
     elif rule.rule_type in (RuleType.PCT_CHANGE_UP, RuleType.PCT_CHANGE_DOWN):

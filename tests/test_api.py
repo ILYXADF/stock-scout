@@ -242,3 +242,53 @@ class TestEventsAndDevEvaluateEndpoints:
         page2 = client.get("/api/v1/events", params={"limit": 1, "offset": 1})
         assert page2.status_code == 200
         assert page2.json()["items"][0]["message"] == "Older event"
+
+        sent_only = client.get("/api/v1/events", params={"delivery_status": "SENT"})
+        assert sent_only.status_code == 200
+        assert sent_only.json()["total"] == 1
+        assert sent_only.json()["items"][0]["message"] == "Older event"
+
+    def test_manual_evaluate_with_price_overrides_and_request_headers(
+        self,
+        client: TestClient,
+    ) -> None:
+        root_resp = client.get("/", headers={"X-Request-ID": "trace-123"})
+        assert root_resp.status_code == 200
+        assert root_resp.headers["X-Request-ID"] == "trace-123"
+        assert "X-Process-Time-Ms" in root_resp.headers
+        assert root_resp.json()["health"] == "/health"
+
+        # Blank symbol query param rejected
+        assert client.get("/api/v1/rules", params={"symbol": "   "}).status_code == 422
+
+        # Create PRICE_ABOVE rule above default mock price ($228.50)
+        rule_resp = client.post(
+            "/api/v1/rules",
+            json={
+                "email": "override@example.com",
+                "symbol": "AAPL",
+                "rule_type": "PRICE_ABOVE",
+                "threshold_value": "250.00",
+            },
+        )
+        assert rule_resp.status_code == 201
+
+        # Default mock price does not trigger
+        no_trigger = client.post("/api/v1/dev/evaluate-now")
+        assert no_trigger.status_code == 200
+        assert no_trigger.json()["alerts_triggered"] == 0
+
+        # Invalid negative override rejected
+        bad_override = client.post(
+            "/api/v1/dev/evaluate-now",
+            json={"price_overrides": {"AAPL": "-5.0"}},
+        )
+        assert bad_override.status_code == 422
+
+        # Valid override triggers alert immediately
+        triggered = client.post(
+            "/api/v1/dev/evaluate-now",
+            json={"price_overrides": {"aapl": "260.00"}},
+        )
+        assert triggered.status_code == 200
+        assert triggered.json()["alerts_triggered"] == 1

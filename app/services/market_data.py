@@ -30,9 +30,7 @@ class MarketDataProvider(ABC):
 
     def get_quotes(self, symbols: Sequence[str]) -> dict[str, Decimal | None]:
         """Fetch quotes for unique normalized symbols."""
-        unique_symbols = list(
-            dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip())
-        )
+        unique_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
         return {symbol: self.get_quote(symbol) for symbol in unique_symbols}
 
 
@@ -99,6 +97,7 @@ def request_with_backoff(
                 attempt + 1,
                 max_retries,
             )
+            response.close()
             sleep_fn(delay)
             continue
 
@@ -132,36 +131,46 @@ class FinnhubMarketDataProvider(MarketDataProvider):
         self._external_client = client
         self._sleep_fn = sleep_fn
 
+    def get_quotes(self, symbols: Sequence[str]) -> dict[str, Decimal | None]:
+        """Fetch quotes for unique normalized symbols over a shared HTTP connection pool."""
+        unique_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not unique_symbols:
+            return {}
+
+        if self._external_client is not None:
+            return {
+                symbol: self._fetch_with_client(self._external_client, symbol)
+                for symbol in unique_symbols
+            }
+
+        with httpx.Client(timeout=self.timeout) as client:
+            return {symbol: self._fetch_with_client(client, symbol) for symbol in unique_symbols}
+
     def get_quote(self, symbol: str) -> Decimal | None:
         normalized = symbol.strip().upper()
         if not normalized:
             return None
 
+        if self._external_client is not None:
+            return self._fetch_with_client(self._external_client, normalized)
+
+        with httpx.Client(timeout=self.timeout) as client:
+            return self._fetch_with_client(client, normalized)
+
+    def _fetch_with_client(self, client: httpx.Client, normalized: str) -> Decimal | None:
         url = f"{self.base_url}/quote"
         params = {"symbol": normalized, "token": self.api_key}
 
         try:
-            if self._external_client is not None:
-                response = request_with_backoff(
-                    self._external_client,
-                    "GET",
-                    url,
-                    max_retries=self.max_retries,
-                    base_backoff=self.base_backoff,
-                    sleep_fn=self._sleep_fn,
-                    params=params,
-                )
-            else:
-                with httpx.Client(timeout=self.timeout) as client:
-                    response = request_with_backoff(
-                        client,
-                        "GET",
-                        url,
-                        max_retries=self.max_retries,
-                        base_backoff=self.base_backoff,
-                        sleep_fn=self._sleep_fn,
-                        params=params,
-                    )
+            response = request_with_backoff(
+                client,
+                "GET",
+                url,
+                max_retries=self.max_retries,
+                base_backoff=self.base_backoff,
+                sleep_fn=self._sleep_fn,
+                params=params,
+            )
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
@@ -242,9 +251,7 @@ class CachedMarketDataService:
         return f"quote:{symbol}"
 
     def get_quotes(self, symbols: Sequence[str]) -> dict[str, Decimal | None]:
-        unique_symbols = list(
-            dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip())
-        )
+        unique_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
         if not unique_symbols:
             return {}
 

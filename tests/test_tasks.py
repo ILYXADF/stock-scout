@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.config import Settings
 from app.domain.evaluator import RuleStatus, RuleType
 from app.models import AlertEvent, AlertRule, DeliveryStatus, PriceSnapshot
 from app.services.market_data import (
@@ -15,12 +16,15 @@ from app.services.market_data import (
     FinnhubMarketDataProvider,
     MarketDataProvider,
     MockMarketDataProvider,
+    build_market_data_provider,
 )
 from app.services.notifier import (
+    ConsoleNotifier,
     Notifier,
     PermanentNotificationError,
     ResendNotifier,
     TransientNotificationError,
+    build_notifier,
 )
 from app.workers import tasks
 from app.workers.tasks import deliver_alert_email, run_evaluation_cycle, send_alert_email
@@ -422,7 +426,7 @@ class TestEvaluationAndEmailTasks:
 
         monkeypatch.setattr(tasks, "deliver_alert_email", raise_transient)
 
-        # Retry 0 triggers self.retry with countdown=1
+        # Retry 0 triggers self.retry with countdown=1 and stores transient error
         retry_sentinel = RuntimeError("celery-retry-invoked")
         mock_retry = MagicMock(side_effect=retry_sentinel)
         monkeypatch.setattr(send_alert_email, "retry", mock_retry)
@@ -434,6 +438,12 @@ class TestEvaluationAndEmailTasks:
             assert mock_retry.call_args.kwargs["countdown"] == 1
         finally:
             send_alert_email.pop_request()
+
+        with session_factory() as session:
+            pending_event = session.get(AlertEvent, UUID(event_id))
+            assert pending_event is not None
+            assert pending_event.delivery_status == DeliveryStatus.PENDING
+            assert "Temporary 503" in (pending_event.error_message or "")
 
         # Max retries exhausted -> marks FAILED in DB
         send_alert_email.push_request(retries=send_alert_email.max_retries)
@@ -448,3 +458,71 @@ class TestEvaluationAndEmailTasks:
             assert db_event is not None
             assert db_event.delivery_status == DeliveryStatus.FAILED
             assert "Temporary 503" in (db_event.error_message or "")
+
+    def test_unexpired_price_cooldown_skips_market_data_polling(
+        self,
+        session_factory: sessionmaker[Session],
+        fake_redis: FakeRedis,
+    ) -> None:
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+        with session_factory() as session:
+            session.add(
+                AlertRule(
+                    email="cool@example.com",
+                    symbol="META",
+                    rule_type=RuleType.PRICE_ABOVE,
+                    threshold_value=Decimal("500.00"),
+                    cooldown_minutes=60,
+                    status=RuleStatus.COOLDOWN,
+                    last_triggered_at=now - timedelta(minutes=10),
+                    cooldown_until=now + timedelta(minutes=50),
+                )
+            )
+            session.commit()
+
+        provider = CountingProvider({"META": Decimal("590.00")})
+        service = CachedMarketDataService(
+            provider=provider,
+            redis_client=fake_redis,  # type: ignore[arg-type]
+            cache_ttl_seconds=0,
+        )
+        summary = run_evaluation_cycle(
+            session_factory=session_factory,
+            market_data_service=service,
+            enqueue_email_fn=lambda _eid: None,
+            now=now,
+        )
+        assert summary["symbols_checked"] == 0
+        assert provider.calls == []
+
+
+class TestProviderFallbacksAndBatching:
+    def test_factories_fall_back_safely_when_api_keys_missing(self) -> None:
+        unconfigured = Settings(
+            market_data_provider="finnhub",
+            finnhub_api_key="your_finnhub_key",
+            notifier_provider="resend",
+            resend_api_key="",
+        )
+        assert isinstance(build_market_data_provider(unconfigured), MockMarketDataProvider)
+        assert isinstance(build_notifier(unconfigured), ConsoleNotifier)
+
+        configured = Settings(
+            market_data_provider="finnhub",
+            finnhub_api_key="real-fh-key",
+            notifier_provider="resend",
+            resend_api_key="real-re-key",
+        )
+        assert isinstance(build_market_data_provider(configured), FinnhubMarketDataProvider)
+        assert isinstance(build_notifier(configured), ResendNotifier)
+
+    def test_finnhub_batch_quotes_partial_failure(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.params["symbol"] == "AAPL":
+                return httpx.Response(200, json={"c": 225.25})
+            return httpx.Response(404, json={"error": "not found"})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        provider = FinnhubMarketDataProvider(api_key="key", max_retries=0, client=client)
+        quotes = provider.get_quotes(["AAPL", "BAD", "aapl"])
+        assert quotes == {"AAPL": Decimal("225.25"), "BAD": None}

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Generator
 
 from fastapi import APIRouter, Depends, status
@@ -10,6 +11,7 @@ from app.config import get_settings
 from app.db import get_db
 from app.schemas import HealthResponse
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
 
 
@@ -43,15 +45,17 @@ def health_check(
     try:
         db.execute(text("SELECT 1"))
     except Exception as exc:
-        db_status = f"error: {exc}"
+        logger.warning("Health check database failure: %s", exc)
+        db_status = "error: unavailable"
         healthy = False
 
     try:
         if not redis_client.ping():
-            redis_status = "error: ping returned False"
+            redis_status = "error: ping failed"
             healthy = False
     except Exception as exc:
-        redis_status = f"error: {exc}"
+        logger.warning("Health check Redis failure: %s", exc)
+        redis_status = "error: unavailable"
         healthy = False
 
     payload = HealthResponse(
