@@ -12,6 +12,12 @@ def _default_database_url() -> str:
     return "postgresql+psycopg://postgres:postgres@localhost:5432/stock_scout"
 
 
+def _default_market_data_provider() -> Literal["finnhub", "yahoo", "mock"]:
+    if os.environ.get("VERCEL") == "1" and not os.environ.get("MARKET_DATA_PROVIDER"):
+        return "yahoo"
+    return "mock"
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -27,7 +33,9 @@ class Settings(BaseSettings):
     database_url: str = Field(default_factory=_default_database_url)
     redis_url: str = "redis://localhost:6379/0"
 
-    market_data_provider: Literal["finnhub", "mock"] = "mock"
+    market_data_provider: Literal["finnhub", "yahoo", "mock"] = Field(
+        default_factory=_default_market_data_provider
+    )
     finnhub_api_key: str = ""
 
     notifier_provider: Literal["resend", "console"] = "console"

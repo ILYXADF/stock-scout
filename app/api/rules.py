@@ -225,3 +225,25 @@ def evaluate_now(
         alerts_triggered=int(summary["alerts_triggered"]),
         event_ids=[UUID(eid) for eid in summary["event_ids"]],
     )
+
+
+@router.get("/quote/{symbol}", tags=["rules"])
+def get_live_quote(symbol: str) -> dict[str, object]:
+    """Fetch the current live market price for a stock symbol."""
+    from app.config import get_settings
+    from app.services.market_data import build_market_data_provider
+
+    normalized = _normalize_symbol_filter(symbol)
+    settings = get_settings()
+    provider = build_market_data_provider(settings)
+    price = provider.get_quote(normalized)
+    if price is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Could not fetch live market price for symbol '{normalized}'",
+        )
+    return {
+        "symbol": normalized,
+        "price": float(price),
+        "provider": settings.market_data_provider,
+    }

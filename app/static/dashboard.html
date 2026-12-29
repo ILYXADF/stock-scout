@@ -58,7 +58,10 @@
       <div>
         <section class="card">
           <h2>Create Alert Rule</h2>
-          <div class="field"><label>Ticker Symbol</label><input id="sym" value="AAPL" placeholder="AAPL, NVDA, MSFT" /></div>
+          <div class="field">
+            <label>Ticker Symbol <span id="liveQuoteBadge" style="color:#38bdf8;font-weight:700;margin-left:6px;">Fetching live price...</span></label>
+            <input id="sym" value="AAPL" placeholder="AAPL, NVDA, TSLA, MSFT" />
+          </div>
           <div class="field"><label>Alert Email</label><input id="email" type="email" value="investor@example.com" /></div>
           <div class="field">
             <label>Rule Type</label>
@@ -79,13 +82,16 @@
         </section>
 
         <section class="card">
-          <h2>Run Evaluation Cycle</h2>
-          <p class="sub" style="margin-bottom:10px;">Evaluate all armed rules now using mock/Finnhub quotes or an optional price override.</p>
-          <div class="row2 field">
-            <div><label>Override Symbol</label><input id="ovSym" placeholder="e.g. AAPL" /></div>
-            <div><label>Override Price ($ USD)</label><input id="ovPrice" type="text" inputmode="decimal" placeholder="e.g. 250.00" /></div>
-          </div>
-          <button class="btn primary" style="width:100%;" onclick="evaluateNow()">Evaluate Rules Now</button>
+          <h2>Check Live Market Prices</h2>
+          <p class="sub" style="margin-bottom:10px;">Fetches real-time market prices from Yahoo Finance for all armed rules and sends email alerts if thresholds are hit.</p>
+          <button class="btn primary" style="width:100%;" onclick="evaluateNow()">Check Live Prices &amp; Evaluate</button>
+          <details style="margin-top:10px;">
+            <summary style="cursor:pointer;color:#94a3b8;font-size:0.8rem;">Advanced: test with simulated price override</summary>
+            <div class="row2 field" style="margin-top:8px;">
+              <div><label>Override Symbol</label><input id="ovSym" placeholder="e.g. AAPL" /></div>
+              <div><label>Override Price ($ USD)</label><input id="ovPrice" type="text" inputmode="decimal" placeholder="e.g. 250.00" /></div>
+            </div>
+          </details>
           <div id="evalMsg" class="msg"></div>
         </section>
       </div>
@@ -249,7 +255,34 @@
       refreshAll();
     }
 
+    let quoteTimer = null;
+    async function fetchLiveQuote() {
+      const badge = document.getElementById('liveQuoteBadge');
+      const sym = document.getElementById('sym').value.trim().toUpperCase();
+      if (!sym) { badge.textContent = ''; return; }
+      badge.textContent = 'Fetching live price...';
+      try {
+        const res = await fetch(`/api/v1/quote/${encodeURIComponent(sym)}`);
+        const data = await res.json();
+        if (!res.ok) {
+          badge.textContent = 'Symbol not found';
+          badge.style.color = '#f87171';
+          return;
+        }
+        badge.style.color = '#38bdf8';
+        badge.textContent = `Live: $${Number(data.price).toFixed(2)} (${data.provider})`;
+      } catch (e) {
+        badge.textContent = '';
+      }
+    }
+
+    document.getElementById('sym').addEventListener('input', () => {
+      clearTimeout(quoteTimer);
+      quoteTimer = setTimeout(fetchLiveQuote, 450);
+    });
+
     updateRuleTypeUI();
+    fetchLiveQuote();
     refreshAll();
   </script>
 </body>

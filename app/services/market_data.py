@@ -195,6 +195,83 @@ class FinnhubMarketDataProvider(MarketDataProvider):
         return price
 
 
+class YahooFinanceMarketDataProvider(MarketDataProvider):
+    """Live stock quote provider using Yahoo Finance's public chart endpoint (no API key needed)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "https://query1.finance.yahoo.com/v8/finance/chart",
+        timeout: float = 10.0,
+        max_retries: int = 2,
+        base_backoff: float = 0.5,
+        client: httpx.Client | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.base_backoff = base_backoff
+        self._external_client = client
+        self._sleep_fn = sleep_fn
+
+    def get_quotes(self, symbols: Sequence[str]) -> dict[str, Decimal | None]:
+        unique_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not unique_symbols:
+            return {}
+        if self._external_client is not None:
+            return {s: self._fetch_with_client(self._external_client, s) for s in unique_symbols}
+        with httpx.Client(timeout=self.timeout) as client:
+            return {s: self._fetch_with_client(client, s) for s in unique_symbols}
+
+    def get_quote(self, symbol: str) -> Decimal | None:
+        normalized = symbol.strip().upper()
+        if not normalized:
+            return None
+        if self._external_client is not None:
+            return self._fetch_with_client(self._external_client, normalized)
+        with httpx.Client(timeout=self.timeout) as client:
+            return self._fetch_with_client(client, normalized)
+
+    def _fetch_with_client(self, client: httpx.Client, normalized: str) -> Decimal | None:
+        url = f"{self.base_url}/{normalized}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            "Accept": "application/json",
+        }
+        try:
+            response = request_with_backoff(
+                client,
+                "GET",
+                url,
+                max_retries=self.max_retries,
+                base_backoff=self.base_backoff,
+                sleep_fn=self._sleep_fn,
+                headers=headers,
+                params={"interval": "1m", "range": "1d"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Failed to fetch Yahoo Finance quote for %s: %s", normalized, exc)
+            return None
+
+        try:
+            meta = payload["chart"]["result"][0]["meta"]
+            raw_price = meta.get("regularMarketPrice") or meta.get("previousClose")
+        except (KeyError, IndexError, TypeError):
+            logger.warning("Unexpected Yahoo Finance payload for %s", normalized)
+            return None
+
+        if raw_price is None:
+            return None
+        try:
+            price = Decimal(str(raw_price))
+        except InvalidOperation:
+            return None
+        return price if price > Decimal("0") else None
+
+
 class MockMarketDataProvider(MarketDataProvider):
     """Offline deterministic market data provider for local dev and testing."""
 
@@ -313,6 +390,11 @@ class CachedMarketDataService:
 
 def build_market_data_provider(settings: Settings) -> MarketDataProvider:
     """Instantiate the configured market data provider, falling back to Mock if unconfigured."""
+    if settings.market_data_provider == "yahoo":
+        return YahooFinanceMarketDataProvider(
+            timeout=settings.http_timeout_seconds,
+            max_retries=settings.http_max_retries,
+        )
     if settings.market_data_provider == "finnhub":
         key = settings.finnhub_api_key.strip()
         if not key or key == "your_finnhub_key":
