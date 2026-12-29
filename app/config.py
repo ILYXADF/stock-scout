@@ -1,8 +1,15 @@
+import os
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_database_url() -> str:
+    if os.environ.get("VERCEL") == "1" and not os.environ.get("DATABASE_URL"):
+        return "sqlite:////tmp/stock_scout.db"
+    return "postgresql+psycopg://postgres:postgres@localhost:5432/stock_scout"
 
 
 class Settings(BaseSettings):
@@ -17,7 +24,7 @@ class Settings(BaseSettings):
 
     app_name: str = "Stock Scout & Alerting Service"
     app_version: str = "0.1.0"
-    database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/stock_scout"
+    database_url: str = Field(default_factory=_default_database_url)
     redis_url: str = "redis://localhost:6379/0"
 
     market_data_provider: Literal["finnhub", "mock"] = "mock"

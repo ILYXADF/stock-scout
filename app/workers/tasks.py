@@ -51,7 +51,16 @@ def _to_rule_snapshot(rule: AlertRule) -> RuleSnapshot:
     )
 
 
+def _is_vercel_serverless_without_redis() -> bool:
+    import os
+
+    return os.environ.get("VERCEL") == "1" and not os.environ.get("REDIS_URL")
+
+
 def _enqueue_email_default(event_id: str) -> None:
+    if _is_vercel_serverless_without_redis():
+        deliver_alert_email(event_id)
+        return
     send_alert_email.delay(event_id)
 
 
@@ -75,12 +84,13 @@ def run_evaluation_cycle(
     redis_client: Redis | None = None
     owns_redis = False
     if market_data_service is None:
-        redis_client = Redis.from_url(
-            settings.redis_url,
-            socket_connect_timeout=2,
-            socket_timeout=2,
-        )
-        owns_redis = True
+        if not _is_vercel_serverless_without_redis():
+            redis_client = Redis.from_url(
+                settings.redis_url,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
+            owns_redis = True
         provider = build_market_data_provider(settings)
         market_data_service = CachedMarketDataService(
             provider=provider,

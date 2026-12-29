@@ -1,4 +1,5 @@
 import logging
+import os
 from collections.abc import Generator
 
 from fastapi import APIRouter, Depends, status
@@ -49,14 +50,17 @@ def health_check(
         db_status = "error: unavailable"
         healthy = False
 
-    try:
-        if not redis_client.ping():
-            redis_status = "error: ping failed"
+    if os.environ.get("VERCEL") == "1" and not os.environ.get("REDIS_URL"):
+        redis_status = "in-memory (serverless)"
+    else:
+        try:
+            if not redis_client.ping():
+                redis_status = "error: ping failed"
+                healthy = False
+        except Exception as exc:
+            logger.warning("Health check Redis failure: %s", exc)
+            redis_status = "error: unavailable"
             healthy = False
-    except Exception as exc:
-        logger.warning("Health check Redis failure: %s", exc)
-        redis_status = "error: unavailable"
-        healthy = False
 
     payload = HealthResponse(
         status="ok" if healthy else "degraded",
