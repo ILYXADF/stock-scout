@@ -70,7 +70,7 @@
             </select>
           </div>
           <div class="row2 field">
-            <div><label>Threshold</label><input id="threshold" type="number" step="0.01" value="200.00" /></div>
+            <div><label id="thresholdLabel">Target Price ($ USD)</label><input id="threshold" type="text" inputmode="decimal" value="200.00" placeholder="e.g. 200.00" /></div>
             <div><label>Cooldown (min)</label><input id="cooldown" type="number" min="1" value="60" /></div>
           </div>
           <div class="field" id="winWrap" style="display:none;"><label>Window (minutes)</label><input id="windowMin" type="number" min="1" value="60" /></div>
@@ -83,7 +83,7 @@
           <p class="sub" style="margin-bottom:10px;">Evaluate all armed rules now using mock/Finnhub quotes or an optional price override.</p>
           <div class="row2 field">
             <div><label>Override Symbol</label><input id="ovSym" placeholder="e.g. AAPL" /></div>
-            <div><label>Override Price ($)</label><input id="ovPrice" type="number" step="0.01" placeholder="e.g. 250" /></div>
+            <div><label>Override Price ($ USD)</label><input id="ovPrice" type="text" inputmode="decimal" placeholder="e.g. 250.00" /></div>
           </div>
           <button class="btn primary" style="width:100%;" onclick="evaluateNow()">Evaluate Rules Now</button>
           <div id="evalMsg" class="msg"></div>
@@ -115,9 +115,31 @@
   </div>
 
   <script>
-    document.getElementById('ruleType').addEventListener('change', (e) => {
-      document.getElementById('winWrap').style.display = e.target.value.startsWith('PCT_') ? 'block' : 'none';
-    });
+    function parseDecimal(raw) {
+      const cleaned = String(raw || '').trim().replace(/\s+/g, '').replace(',', '.');
+      if (!cleaned) return NaN;
+      return Number(cleaned);
+    }
+
+    function formatApiError(detail) {
+      if (typeof detail === 'string') return detail;
+      if (Array.isArray(detail)) {
+        return detail.map(d => {
+          const field = Array.isArray(d.loc) ? d.loc[d.loc.length - 1] : '';
+          return field ? `${field}: ${d.msg}` : (d.msg || JSON.stringify(d));
+        }).join(' · ');
+      }
+      return JSON.stringify(detail);
+    }
+
+    function updateRuleTypeUI() {
+      const rt = document.getElementById('ruleType').value;
+      const isPct = rt.startsWith('PCT_');
+      document.getElementById('winWrap').style.display = isPct ? 'block' : 'none';
+      document.getElementById('thresholdLabel').textContent = isPct ? 'Percentage Move (%)' : 'Target Price ($ USD)';
+      document.getElementById('threshold').placeholder = isPct ? 'e.g. 5.0' : 'e.g. 200.00';
+    }
+    document.getElementById('ruleType').addEventListener('change', updateRuleTypeUI);
 
     function showMsg(id, text, ok) {
       const el = document.getElementById(id);
@@ -139,17 +161,23 @@
       if (!rules.length) {
         rb.innerHTML = '<tr><td colspan="5" style="color:#94a3b8;">No alert rules yet — create one on the left!</td></tr>';
       } else {
-        rb.innerHTML = rules.map(r => `
+        rb.innerHTML = rules.map(r => {
+          const isPct = String(r.rule_type).startsWith('PCT_');
+          const fmtThreshold = isPct
+            ? `${Number(r.threshold_value).toFixed(2)}%`
+            : `$${Number(r.threshold_value).toFixed(2)}`;
+          return `
           <tr>
             <td><b>${r.symbol}</b></td>
             <td>${r.rule_type}</td>
-            <td>${Number(r.threshold_value).toFixed(2)}</td>
+            <td>${fmtThreshold}</td>
             <td><span class="status-pill ${r.status}">${r.status}</span></td>
             <td style="display:flex;gap:6px;">
               <button class="btn" onclick="toggleRule('${r.id}','${r.status === 'PAUSED' ? 'ARMED' : 'PAUSED'}')">${r.status === 'PAUSED' ? 'Resume' : 'Pause'}</button>
               <button class="btn danger" onclick="deleteRule('${r.id}')">Delete</button>
             </td>
-          </tr>`).join('');
+          </tr>`;
+        }).join('');
       }
 
       const evData = await fetch('/api/v1/events').then(r => r.json());
@@ -170,18 +198,25 @@
 
     async function createRule() {
       const rule_type = document.getElementById('ruleType').value;
+      const threshold_value = parseDecimal(document.getElementById('threshold').value);
+      const cooldown_minutes = Number(document.getElementById('cooldown').value);
+      if (!Number.isFinite(threshold_value) || threshold_value <= 0) {
+        showMsg('createMsg', 'Please enter a valid positive number (e.g. 150 or 150.50).', false);
+        return;
+      }
       const body = {
-        symbol: document.getElementById('sym').value,
-        email: document.getElementById('email').value,
+        symbol: document.getElementById('sym').value.trim(),
+        email: document.getElementById('email').value.trim(),
         rule_type,
-        threshold_value: Number(document.getElementById('threshold').value),
-        cooldown_minutes: Number(document.getElementById('cooldown').value),
+        threshold_value,
+        cooldown_minutes,
       };
       if (rule_type.startsWith('PCT_')) body.window_minutes = Number(document.getElementById('windowMin').value);
       const res = await fetch('/api/v1/rules', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
       const data = await res.json();
-      if (!res.ok) { showMsg('createMsg', JSON.stringify(data.detail), false); return; }
-      showMsg('createMsg', `Created ${data.symbol} ${data.rule_type} rule.`, true);
+      if (!res.ok) { showMsg('createMsg', formatApiError(data.detail), false); return; }
+      const unit = rule_type.startsWith('PCT_') ? `${threshold_value}%` : `$${threshold_value}`;
+      showMsg('createMsg', `Created ${data.symbol} ${data.rule_type} (${unit}) rule.`, true);
       refreshAll();
     }
 
@@ -197,15 +232,24 @@
 
     async function evaluateNow() {
       const sym = document.getElementById('ovSym').value.trim().toUpperCase();
-      const price = document.getElementById('ovPrice').value;
-      const payload = (sym && price) ? { price_overrides: { [sym]: Number(price) } } : {};
+      const rawPrice = document.getElementById('ovPrice').value.trim();
+      let payload = {};
+      if (sym && rawPrice) {
+        const parsed = parseDecimal(rawPrice);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          showMsg('evalMsg', 'Override price must be a positive number (e.g. 250.00).', false);
+          return;
+        }
+        payload = { price_overrides: { [sym]: parsed } };
+      }
       const res = await fetch('/api/v1/dev/evaluate-now', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
       const data = await res.json();
-      if (!res.ok) { showMsg('evalMsg', JSON.stringify(data.detail), false); return; }
+      if (!res.ok) { showMsg('evalMsg', formatApiError(data.detail), false); return; }
       showMsg('evalMsg', `Checked ${data.symbols_checked} symbol(s), evaluated ${data.rules_evaluated} rule(s), triggered ${data.alerts_triggered} alert(s).`, true);
       refreshAll();
     }
 
+    updateRuleTypeUI();
     refreshAll();
   </script>
 </body>
