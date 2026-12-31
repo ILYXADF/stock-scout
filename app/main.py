@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlencode
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import models as _models  # noqa: F401
 from app.api.health import router as health_router
@@ -24,7 +25,9 @@ settings = get_settings()
 if settings.database_url.startswith("sqlite"):
     Base.metadata.create_all(bind=engine)
 
-DASHBOARD_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PUBLIC_DIR = PROJECT_ROOT / "public"
+INDEX_HTML_PATH = PUBLIC_DIR / "index.html"
 
 TAGS_METADATA = [
     {"name": "health", "description": "Service, PostgreSQL, and Redis health checks."},
@@ -97,10 +100,10 @@ async def request_context_middleware(request: Request, call_next) -> Response:
 
 @app.get("/", include_in_schema=False)
 def root(request: Request) -> Response:
-    """Serve interactive dashboard to browsers, or service metadata JSON to API clients."""
+    """Serve shadcn/ui SPA to browsers, or service metadata JSON to API clients."""
     accept = request.headers.get("accept", "")
-    if "text/html" in accept and DASHBOARD_PATH.exists():
-        return HTMLResponse(content=DASHBOARD_PATH.read_text(encoding="utf-8"))
+    if "text/html" in accept and INDEX_HTML_PATH.exists():
+        return HTMLResponse(content=INDEX_HTML_PATH.read_text(encoding="utf-8"))
     return JSONResponse(
         content={
             "service": settings.app_name,
@@ -113,3 +116,7 @@ def root(request: Request) -> Response:
 
 app.include_router(health_router)
 app.include_router(api_router)
+
+ASSETS_DIR = PUBLIC_DIR / "assets"
+if ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
